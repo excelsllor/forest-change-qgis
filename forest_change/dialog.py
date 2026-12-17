@@ -408,7 +408,15 @@ class ForestChangeDialog(QDialog):
         env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
         env["PYTHONUNBUFFERED"] = "1"
         env.setdefault("MALLOC_ARENA_MAX", "2")
-        cmd = [sys.executable, "-m", "forest_change.worker",
+        # QGIS on Windows may report qgis-bin.exe as sys.executable; a plain
+        # python interpreter is needed for the worker subprocess.
+        worker_python = os.environ.get("FC_WORKER_PYTHON") or sys.executable
+        if "python" not in os.path.basename(worker_python).lower():
+            candidate = os.path.join(os.environ.get("OSGEO4W_ROOT", ""),
+                                     "apps", "Python312", "python.exe")
+            if os.path.isfile(candidate):
+                worker_python = candidate
+        cmd = [worker_python, "-m", "forest_change.worker",
                json.dumps(payload, ensure_ascii=False)]
         proc = subprocess.Popen(cmd, cwd=root, env=env,
                                 stdout=subprocess.PIPE,
@@ -447,11 +455,13 @@ class ForestChangeDialog(QDialog):
         if not out_dir:
             QMessageBox.warning(self, "Ошибка", "Укажите папку вывода (маски)")
             return
-        path = os.path.join(out_dir, "features")
-        if not os.path.isdir(path):
+        paths = [os.path.join(out_dir, d) for d in ("cache", "features")]
+        paths = [p for p in paths if os.path.isdir(p)]
+        if not paths:
             QMessageBox.information(self, "Кэш", "Кэш признаков не найден")
             return
-        shutil.rmtree(path, ignore_errors=True)
+        for path in paths:
+            shutil.rmtree(path, ignore_errors=True)
         QMessageBox.information(self, "Кэш", "Кэш признаков удалён")
 
     def _check_inputs(self):
@@ -489,7 +499,7 @@ class ForestChangeDialog(QDialog):
                     self.iface.mapCanvas().refresh()
             self.status.setText(
                 f"Маска готова: изменённых пикселей {summary['changed_px']} "
-                f"({summary['changed_ha']:.1f} га), порог маски {summary.get('mask_thr', 0.5)}. "
+                f"({summary['changed_ha']:.1f} га). "
                 f"Файл: {summary['mask_tif']}")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Ошибка", f"{exc}\n\n{traceback.format_exc()}")

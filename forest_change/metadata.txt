@@ -1,15 +1,14 @@
-﻿[general]
+[general]
 name=Forest Change Detection (DOFA+CfC)
 qgisMinimumVersion=3.16
 qgisMaximumVersion=4.99
-description=Forest change detection on a single DOFA-distilled encoder (768-d): the mask (DOFA features + 3x3 cross-attention context + one Bi-CfC block + attention readout, val F1 0.925, p3 0.906) and the type classifier (same encoder + 3x3 context + two Bi-CfC blocks + attention readout + texture/spectral features; val acc 0.936, macro01 0.868, p3 macro01 0.909) share one ONNX encoder. The third mask is now a CfC U-Net at 10 m (developed CfCBiBlock + attention, threshold 0.438, min_px 11) inside the changed chips, reporting the affected area; dNDVI/dNBR is the fallback. All models and onnxruntime are bundled; caches and intermediate-date toggles are supported. A persistent per-chip feature store, COG input cache and out-of-process worker speed up reruns; OpenVINO CPU is optional and ONNX Runtime DML/CPU remains the default.
-version=0.22.0
+description=Forest change detection (logging/windfall/fire) from multitemporal Sentinel-2. Mask: small distilled CNN encoder (256-d features, shared across dates) + 3x3 cross-attention context + bidirectional CfC head (Vozh val F1 0.929). Type: only changed chips, big DOFA-distilled encoder (12x768) + TypeNet CfC + 9 texture features (Vozh val acc 0.937, windfall F1 0.789 after EA bias +1.5). Area: CfC U-Net at 10 m inside the changed chips (threshold 0.438, min_px 11; dNDVI/dNBR fallback). ONNX Runtime CPU/DirectML bundled; optional OpenVINO CPU; caches and out-of-process worker.
+version=0.23.0
 author=Forest Hackathon Team
 email=team@example.com
-about=One DOFA-distilled 768-d encoder is shared by two models: the change mask (3x3 cross-attention context + one Bi-CfC block + attention readout; val F1 0.925, p3 0.906) and the change type (logging/windfall/fire; 3x3 context + two Bi-CfC blocks + attention readout + texture9/spectral9; val acc 0.936, macro01 0.868, p3 macro01 0.909). Dynamic T 2-8, length-aware CfC, dt/doy, SCL/NDVI validity; the optional third pixel-level dNDVI/dNBR mask reports the affected area; outputs are the class raster, polygons, cells layer and disturbance.tif. Models + bundled onnxruntime (DML/CPU by default); mask/type caches; intermediate-date toggles. A persistent per-chip feature store is shared by the mask and type stages; optional COG input cache and out-of-process worker are available. OpenVINO CPU f32/bf16 is optional; int8 is not bundled.
+about=Change mask: small distilled encoder + CtxAttn 3x3 + bidirectional length-aware CfC; change type (logging/windfall/fire): big distilled encoder + TypeNet CfC + texture9 only for changed chips; pixel-level area: CfC U-Net at 10 m (dNDVI/dNBR fallback). Dynamic T, dt/doy, SCL/NDVI validity; outputs mask.tif, classes.tif, changes.gpkg, cells.gpkg, summary.json, disturbance.tif. Models and onnxruntime (DML/CPU) are bundled; OpenVINO CPU is optional.
 tracker=https://github.com/excelsllor/forest-change-qgis/issues
 repository=https://github.com/excelsllor/forest-change-qgis
 tags=forest,change detection,dofa,vit,remote sensing
 category=Analysis
 icon=icon.png
-

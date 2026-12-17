@@ -54,6 +54,8 @@ def _run(payload):
 
 
 def main(argv=None):
+    from ._debug_hook import maybe_start
+    maybe_start("worker")  # debugpy attach when FC_QGIS_DEBUG=1 (waits for client)
     argv = argv or sys.argv
     try:
         payload = json.loads(argv[1]) if len(argv) > 1 else json.load(sys.stdin)

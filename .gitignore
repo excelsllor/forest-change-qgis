@@ -1,4 +1,4 @@
-﻿__pycache__/
+__pycache__/
 *.pyc
 *.zip
 forest_change/model/*.onnx
@@ -7,3 +7,4 @@ forest_change/model/*.pth
 !forest_change/model/masknet_cfc.onnx
 !forest_change/model/typenet_cfc.onnx
 !forest_change/model/cfc_unet_p3.onnx
+!forest_change/model/masknet_encoder.onnx

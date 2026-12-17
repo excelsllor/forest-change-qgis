@@ -6,6 +6,8 @@ try:  # Qt6 (QGIS 4): QAction lives in QtGui
 except ImportError:  # Qt5 (QGIS 3)
     from qgis.PyQt.QtWidgets import QAction
 
+from ._debug_hook import maybe_start
+
 
 class ForestChangePlugin:
     def __init__(self, iface):
@@ -14,6 +16,7 @@ class ForestChangePlugin:
         self.dialog = None
 
     def initGui(self):
+        maybe_start("gui")  # debugpy attach when FC_QGIS_DEBUG=1 (no-op otherwise)
         self.action = QAction("Forest Change", self.iface.mainWindow())
         self.action.setToolTip("Detect and classify forest changes (logging / windfall / fire)")
         self.action.triggered.connect(self.run)

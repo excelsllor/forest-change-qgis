@@ -811,25 +811,34 @@ class MaskCtxModel:
             buf = fh.read()
         self.sess = ort.InferenceSession(buf, _ort_options(),
                                          providers=["CPUExecutionProvider"])
+        ins = {i.name: i for i in self.sess.get_inputs()}
+        self._valid_bool = "bool" in (ins["valid"].type if "valid" in ins else "")
+        self.has_lengths = "lengths" in ins
 
     @property
     def provider(self):
         return self.sess.get_providers()[0]
 
-    def run(self, feats, ctx, valid, dt, doy):
-        """feats (M,T,768), ctx (M,T,3,3,768), valid (M,T,3,3) -> (M,2)."""
-        return self.sess.run(None, {"feats": np.ascontiguousarray(feats, np.float32),
-                                    "ctx": np.ascontiguousarray(ctx, np.float32),
-                                    "valid": np.asarray(valid, dtype=bool),
-                                    "dt": np.ascontiguousarray(dt, np.float32),
-                                    "doy": np.ascontiguousarray(doy, np.float32)})[0]
+    def run(self, feats, ctx, valid, dt, doy, lengths=None):
+        """feats (M,T,dim), ctx (M,T,3,3,dim), valid (M,T,3,3), dt, doy -> (M,2)."""
+        feed = {"feats": np.ascontiguousarray(feats, np.float32),
+                "ctx": np.ascontiguousarray(ctx, np.float32),
+                "valid": np.asarray(valid, dtype=bool if self._valid_bool else np.float32),
+                "dt": np.ascontiguousarray(dt, np.float32),
+                "doy": np.ascontiguousarray(doy, np.float32)}
+        if self.has_lengths:
+            if lengths is None:
+                lengths = np.full(len(feats), feats.shape[1], np.int64)
+            feed["lengths"] = np.asarray(lengths, np.int64)
+        return self.sess.run(None, feed)[0]
 
 
 class OpenVINOEncoder:
     """Encoder on the OpenVINO CPU plugin (f32 default, bf16 optional)."""
 
-    def __init__(self, path, precision=None):
+    def __init__(self, path, precision=None, dim=768):
         import openvino as ov
+        self.dim = int(dim)
         self.precision = (precision or OV_PRECISION or "f32").lower()
         self.core = ov.Core()
         model = self.core.read_model(path)
@@ -852,7 +861,7 @@ class OpenVINOEncoder:
         chips = np.ascontiguousarray(chips, dtype=np.float32)
         n = len(chips)
         if n == 0:
-            return np.empty((0, 768), np.float32)
+            return np.empty((0, self.dim), np.float32)
         out = []
         for i0 in range(0, n, OV_BATCH):
             chunk = chips[i0:i0 + OV_BATCH]
@@ -869,9 +878,10 @@ class OpenVINOEncoder:
 class EncoderModel:
     """Channel-agnostic CNN encoder (12 layers x 768, ONNX): chips -> per-date features."""
 
-    def __init__(self, path, provider="cpu"):
+    def __init__(self, path, provider="cpu", dim=768):
         self._ov = None
         self.sess = None
+        self.dim = int(dim)
         orig_path = path
         pref = str(provider or "auto").lower()
         ov_precision = None
@@ -881,7 +891,7 @@ class EncoderModel:
             pref = "openvino"
         if pref in ("openvino", "ov", "cpu-openvino"):
             try:
-                self._ov = OpenVINOEncoder(ov_path, precision=ov_precision)
+                self._ov = OpenVINOEncoder(ov_path, precision=ov_precision, dim=self.dim)
                 return
             except Exception as exc:
                 print(f"[forest_change] OpenVINO недоступен ({exc}); ONNX Runtime",
@@ -908,7 +918,7 @@ class EncoderModel:
             return self._ov.run(chips)
         chips = np.ascontiguousarray(chips, dtype=np.float32)
         if len(chips) == 0:
-            return np.empty((0, 768), np.float32)
+            return np.empty((0, self.dim), np.float32)
         out = []
         for i0 in range(0, len(chips), RUN_BATCH):
             out.append(self.sess.run(None, {"vol": chips[i0:i0 + RUN_BATCH]})[0])
@@ -916,7 +926,7 @@ class EncoderModel:
 
 
 class TypeCfCModel:
-    """TypeNet CfC with dynamic T (ONNX Loop): feats + dt + doy -> (M,3) logits.
+    """TypeNet CfC with dynamic T (ONNX Loop): feats + dt + doy (+spec) -> (M,3).
 
     Runs on CPU: the ONNX Loop operator produces wrong results on DirectML.
     """
@@ -927,24 +937,17 @@ class TypeCfCModel:
             buf = fh.read()
         self.sess = ort.InferenceSession(buf, _ort_options(),
                                          providers=["CPUExecutionProvider"])
-        self.has_ctx = any(i.name == "ctx" for i in self.sess.get_inputs())
-        self.has_tex = any(i.name == "tex" for i in self.sess.get_inputs())
         self.has_spec = any(i.name == "spec" for i in self.sess.get_inputs())
 
     @property
     def provider(self):
         return self.sess.get_providers()[0]
 
-    def run(self, feats, ctx, valid, dt, doy, tex, spec):
+    def run(self, feats, dt, doy, spec=None):
         feed = {"feats": np.ascontiguousarray(feats, np.float32),
                 "dt": np.ascontiguousarray(dt, np.float32),
                 "doy": np.ascontiguousarray(doy, np.float32)}
-        if self.has_ctx:
-            feed["ctx"] = np.ascontiguousarray(ctx, np.float32)
-            feed["valid"] = np.asarray(valid, dtype=bool)
-        if self.has_tex:
-            feed["tex"] = np.ascontiguousarray(tex, np.float32)
-        if self.has_spec:
+        if self.has_spec and spec is not None:
             feed["spec"] = np.ascontiguousarray(spec, np.float32)
         return self.sess.run(None, feed)[0]
 
@@ -955,23 +958,18 @@ def compute_mask(mode, out_dir, period=None, mosaic_dir=None, files=None, t1_pat
                  force_mask=False):
     """Model-based change mask -> mask.tif (1 changed chip / 0 / 255).
 
-    MaskNet-v2 (bicfcpn_big ONNX) processes the raw-reflectance time series of every
-    32 px chip (up to 8 dates, zero padded) with dt (years) and doy (sin/cos/year).
+    Small distilled encoder (256-d features, shared across dates) + CtxAttn 3x3 context
+    + bidirectional CfC mask head on every 32 px chip (up to 4 dates selected).
     """
     if not mask_model or not os.path.exists(mask_model):
-        raise ValueError(f"РњРѕРґРµР»СЊ РјР°СЃРєРё РЅРµ РЅР°Р№РґРµРЅР°: {mask_model}")
+        raise ValueError(f"Модель маски не найдена: {mask_model}")
     _BOA_MODE.clear()
     _BOA_AMBIG.clear()
     os.makedirs(out_dir, exist_ok=True)
-    raw_files = list(files or []) or ([t1_path, t2_path]
-                                     if t1_path and t2_path else [])
+    s = _setup(mode, period, mosaic_dir, files, t1_path, t2_path, aoi_bbox)
     if mode != "period":
-        raw_files, aoi_bbox = _cog_inputs(raw_files, aoi_bbox, out_dir)
-    s = _setup(mode, period, mosaic_dir, raw_files, None, None, aoi_bbox)
-    if mode != "period":
-        s["series_files"] = list(raw_files)
+        s["series_files"] = list(files or []) or ([t1_path, t2_path] if t1_path else [])
     labels, dt_all, kind, paths = _series_for(s, mode, dates)
-    labels_all = list(labels)
     warn = _series_warning(labels, dt_all, mode)
     sel = _select_dates(len(labels), cap=MASK_CTX_T, keep_intermediate=use_intermediate)
     labels = [labels[i] for i in sel]
@@ -980,16 +978,12 @@ def compute_mask(mode, out_dir, period=None, mosaic_dir=None, files=None, t1_pat
         dt_sel[k] = float(dt_all[sel[k - 1] + 1:sel[k] + 1].sum())
     doy_sel = np.stack([_doy3(l, year=(kind != "mosaic")) for l in labels]) \
         if labels else np.zeros((0, 3), np.float32)
-    print(f"[forest_change] РјР°СЃРєР°: {len(sel)} РґР°С‚ РёР· {len(dt_all)} (РїРµСЂРІР°СЏ/РїРѕСЃР»РµРґРЅСЏСЏ СЃРѕС…СЂР°РЅРµРЅС‹), "
-          f"РјРѕРґРµР»СЊ {os.path.basename(mask_model)}", flush=True)
+    print(f"[forest_change] маска: {len(sel)} дат из {len(dt_all)} (первая/последняя сохранены), "
+          f"модель {os.path.basename(mask_model)}", flush=True)
 
-    enc_path = os.path.join(os.path.dirname(mask_model), "typenet_encoder.onnx")
+    enc_path = os.path.join(os.path.dirname(mask_model), "masknet_encoder.onnx")
     if not os.path.exists(enc_path):
-        raise ValueError(f"DOFA-СЌРЅРєРѕРґРµСЂ РЅРµ РЅР°Р№РґРµРЅ СЂСЏРґРѕРј СЃ РјР°СЃРєРѕР№: {enc_path}")
-    store = _feature_store(out_dir, mode, s, labels_all, band_idx,
-                           model_paths=[enc_path],
-                           engine=f"{provider}:{OV_PRECISION}")
-    date_indices = [store.date_index(l) for l in labels]
+        raise ValueError(f"Энкодер маски не найден рядом с моделью: {enc_path}")
     src_sig = []
     if mode == "period":
         for l in labels:
@@ -1002,11 +996,10 @@ def compute_mask(mode, out_dir, period=None, mosaic_dir=None, files=None, t1_pat
             if pth and os.path.exists(pth):
                 src_sig.append((os.path.basename(pth), os.path.getmtime(pth)))
     cache_key = hashlib.md5(json.dumps({
-        "v": 4, "mode": mode, "period": period, "labels": labels,
+        "v": 2, "mode": mode, "period": period, "labels": labels,
         "dt": [round(float(x), 4) for x in dt_sel],
         "inter": bool(use_intermediate),
         "thr": float(thr if thr is not None else CHANGE_THR),
-        "mask_thr": float(MASK_PROB_THR),
         "model": os.path.getmtime(mask_model), "enc": os.path.getmtime(enc_path),
         "src": src_sig, "aoi": [s["c0"], s["r0"], s["w"], s["h"]],
         "band_idx": list(band_idx) if band_idx else None,
@@ -1021,9 +1014,8 @@ def compute_mask(mode, out_dir, period=None, mosaic_dir=None, files=None, t1_pat
             if cached.get("key") == cache_key:
                 summary = cached["summary"]
                 summary["cached"] = True
-                print(f"[forest_change] РјР°СЃРєР°: РєСЌС€ ({summary.get('changed_ha', 0):.1f} РіР°) вЂ” "
-                      f"РїСЂРѕРїСѓСЃРєР°СЋ СЂР°СЃС‡С‘С‚", flush=True)
-                store.close()
+                print(f"[forest_change] маска: кэш ({summary.get('changed_ha', 0):.1f} га) — "
+                      f"пропускаю расчёт", flush=True)
                 return summary
         except Exception:
             pass
@@ -1031,9 +1023,9 @@ def compute_mask(mode, out_dir, period=None, mosaic_dir=None, files=None, t1_pat
     ds = _create_raster(path, s["gt"], s["c0"], s["r0"], s["w"], s["h"], s["proj"])
     band = ds.GetRasterBand(1)
     tiles = _tiles(s["w"], s["h"])
-    enc = EncoderModel(enc_path, provider)
+    enc = EncoderModel(enc_path, provider, dim=256)
     model = MaskCtxModel(mask_model, provider)
-    print(f"[forest_change] РјР°СЃРєР°: СЌРЅРєРѕРґРµСЂ {os.path.basename(enc_path)} + attention-РєРѕРЅС‚РµРєСЃС‚ 3x3 "
+    print(f"[forest_change] маска: энкодер {os.path.basename(enc_path)} + attention-контекст 3x3 "
           f"+ CfC {os.path.basename(mask_model)}", flush=True)
     changed_chips = 0
     invalid_px = 0
@@ -1045,16 +1037,13 @@ def compute_mask(mode, out_dir, period=None, mosaic_dir=None, files=None, t1_pat
     def flush():
         for feats, ctx, cval, dtb, doyb, pos in buf:
             n = len(feats)
-            for i0 in range(0, n, MASK_BATCH):
-                logits = model.run(feats[i0:i0 + MASK_BATCH],
-                                   ctx[i0:i0 + MASK_BATCH],
-                                   cval[i0:i0 + MASK_BATCH],
-                                   dtb[i0:i0 + MASK_BATCH],
-                                   doyb[i0:i0 + MASK_BATCH])
-                logits = np.asarray(logits, dtype=np.float32).reshape(-1)
-                probs = 1.0 / (1.0 + np.exp(-logits))
-                for j in range(probs.shape[0]):
-                    if float(probs[j]) > MASK_PROB_THR:
+            ln = np.full(n, feats.shape[1], np.int64)      # all selected dates are valid
+            for i0 in range(0, n, 512):
+                logits = model.run(feats[i0:i0 + 512], ctx[i0:i0 + 512],
+                                   cval[i0:i0 + 512], dtb[i0:i0 + 512],
+                                   doyb[i0:i0 + 512], ln[i0:i0 + 512])
+                for j in range(logits.shape[0]):
+                    if int(np.argmax(logits[j])) == 1:
                         cells_changed.append(pos[i0 + j])
         buf.clear()
 
@@ -1082,7 +1071,7 @@ def compute_mask(mode, out_dir, period=None, mosaic_dir=None, files=None, t1_pat
         invalid = np.zeros((th, tw), bool)
         nc, nr = ew // CHIP, eh // CHIP
         ox, oy = x - hx0, y - hy0
-        grid = np.zeros((len(labels), nr, nc, 768), np.float32)
+        grid = np.zeros((len(labels), nr, nc, 256), np.float32)
         gvalid = np.zeros((len(labels), nr, nc), bool)
         series = []
         for li, (bands, scl) in enumerate(reads):
@@ -1093,10 +1082,10 @@ def compute_mask(mode, out_dir, period=None, mosaic_dir=None, files=None, t1_pat
             chips = b.reshape(6, nr, CHIP, nc, CHIP).transpose(1, 3, 0, 2, 4)
             chips = np.ascontiguousarray(chips).reshape(nr * nc, 6, CHIP, CHIP)
             gvalid[li] = (chips.sum(axis=(1, 2, 3)) > 0).reshape(nr, nc)
-            f = np.empty((nr * nc, 768), np.float32)
-            for i0 in range(0, nr * nc, RUN_BATCH):
-                f[i0:i0 + RUN_BATCH] = enc.run(chips[i0:i0 + RUN_BATCH])
-            grid[li] = f.reshape(nr, nc, 768)
+            f = np.empty((nr * nc, 256), np.float32)
+            for i0 in range(0, nr * nc, 512):
+                f[i0:i0 + 512] = enc.run(chips[i0:i0 + 512])
+            grid[li] = f.reshape(nr, nc, 256)
         first_i = series[0][:, oy:oy + th, ox:ox + tw]
         last_i = series[-1][:, oy:oy + th, ox:ox + tw]
         invalid |= (first_i[3] == 0) | (last_i[3] == 0)
@@ -1104,12 +1093,6 @@ def compute_mask(mode, out_dir, period=None, mosaic_dir=None, files=None, t1_pat
             invalid |= (_ndvi(first_i) < FOREST_NDVI_MIN) & (_ndvi(last_i) < FOREST_NDVI_MIN)
         cells_changed.clear()
         nh, nw = th // CHIP, tw // CHIP
-        if store.enabled and nh and nw:
-            gy0, gx0 = y // CHIP, x // CHIP
-            store.write_tile(
-                grid[:, oy // CHIP:oy // CHIP + nh, ox // CHIP:ox // CHIP + nw, :],
-                gvalid[:, oy // CHIP:oy // CHIP + nh, ox // CHIP:ox // CHIP + nw],
-                gx0, gy0, date_indices)
         if nh and nw:
             inv_frac = invalid[:nh * CHIP, :nw * CHIP].reshape(
                 nh, CHIP, nw, CHIP).mean(axis=(1, 3))
@@ -1121,12 +1104,12 @@ def compute_mask(mode, out_dir, period=None, mosaic_dir=None, files=None, t1_pat
                 gg0 = (x - hx0) // CHIP
                 rows = g0 + sel[:, 0]
                 cols = gg0 + sel[:, 1]
-                pad = np.zeros((Tn, nr + 2, nc + 2, 768), np.float32)
+                pad = np.zeros((Tn, nr + 2, nc + 2, 256), np.float32)
                 pad[:, 1:-1, 1:-1] = grid
                 pv = np.zeros((Tn, nr + 2, nc + 2), bool)
                 pv[:, 1:-1, 1:-1] = gvalid
                 feats = grid[:, rows, cols].transpose(1, 0, 2)          # (n,T,256)
-                ctx = np.empty((n, Tn, 3, 3, 768), np.float32)
+                ctx = np.empty((n, Tn, 3, 3, 256), np.float32)
                 cval = np.empty((n, Tn, 3, 3), bool)
                 for dj in (-1, 0, 1):
                     for di in (-1, 0, 1):
@@ -1166,13 +1149,10 @@ def compute_mask(mode, out_dir, period=None, mosaic_dir=None, files=None, t1_pat
                "boa_checked": len(_BOA_MODE), "boa_mode": _BOA_ENV,
                "series_warning": warn, "intermediate_mask": bool(use_intermediate),
                "cached": False, "thr": float(thr if thr is not None else CHANGE_THR),
-               "mask_thr": float(MASK_PROB_THR),
                "tile_px": TILE_PX, "tiles": len(tiles),
                "changed_chips": changed_chips, "changed_px": changed_chips * CHIP * CHIP,
                "invalid_px": invalid_px,
-               "changed_ha": float(changed_chips * CHIP * CHIP * px_area), "mask_tif": path,
-               "feature_store": store.info()}
-    store.close()
+               "changed_ha": float(changed_chips * CHIP * CHIP * px_area), "mask_tif": path}
     with open(os.path.join(out_dir, "mask_summary.json"), "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=2, ensure_ascii=False)
     with open(cache_file, "w", encoding="utf-8") as fh:
@@ -1448,13 +1428,9 @@ def predict(mode, model_path, out_dir, period=None, mosaic_dir=None, files=None,
     _BOA_MODE.clear()
     _BOA_AMBIG.clear()
     os.makedirs(out_dir, exist_ok=True)
-    raw_files = list(files or []) or ([t1_path, t2_path]
-                                     if t1_path and t2_path else [])
+    s = _setup(mode, period, mosaic_dir, files, t1_path, t2_path, aoi_bbox)
     if mode != "period":
-        raw_files, aoi_bbox = _cog_inputs(raw_files, aoi_bbox, out_dir)
-    s = _setup(mode, period, mosaic_dir, raw_files, None, None, aoi_bbox)
-    if mode != "period":
-        s["series_files"] = list(raw_files)
+        s["series_files"] = list(files or []) or ([t1_path, t2_path] if t1_path else [])
     gt, proj, c0, r0, w, h = s["gt"], s["proj"], s["c0"], s["r0"], s["w"], s["h"]
     cls_path = os.path.join(out_dir, "classes.tif")
     ds_out = _create_raster(cls_path, gt, c0, r0, w, h, proj)
@@ -1471,9 +1447,8 @@ def predict(mode, model_path, out_dir, period=None, mosaic_dir=None, files=None,
         mask_dy = int(round((gt[3] + r0 * gt[5] - mgt[3]) / gt[5]))
     enc_path = os.path.join(os.path.dirname(model_path), "typenet_encoder.onnx")
     if not os.path.exists(enc_path):
-        raise ValueError(f"Р­РЅРєРѕРґРµСЂ С‚РёРїРѕРІ РЅРµ РЅР°Р№РґРµРЅ СЂСЏРґРѕРј СЃ РјРѕРґРµР»СЊСЋ: {enc_path}")
+        raise ValueError(f"Энкодер типов не найден рядом с моделью: {enc_path}")
     labels, dt_all, kind, paths = _series_for(s, mode, None)
-    labels_all = list(labels)
     warn = _series_warning(labels, dt_all, mode)
     sel = _select_dates(len(labels), keep_intermediate=use_intermediate)
     labels = [labels[i] for i in sel]
@@ -1483,99 +1458,95 @@ def predict(mode, model_path, out_dir, period=None, mosaic_dir=None, files=None,
     doy_sel = np.stack([_doy3(l, year=(kind != "mosaic")) for l in labels])
     enc = EncoderModel(enc_path, provider)
     cfc = TypeCfCModel(model_path, provider)
-    store = _feature_store(out_dir, mode, s, labels_all, band_idx,
-                           model_paths=[enc_path],
-                           engine=f"{provider}:{OV_PRECISION}")
-    date_indices = [store.date_index(l) for l in labels]
-    print(f"[forest_change] С‚РёРїС‹: TypeNet (СЌРЅРєРѕРґРµСЂ {os.path.basename(enc_path)} + "
-          f"cross-attention readout {os.path.basename(model_path)}, РґРёРЅР°РјРёС‡РµСЃРєРѕРµ T, "
-          f"readout РЅР° CPU{', texture 9' if cfc.has_spec else ''}), {len(labels)} РґР°С‚, "
-          f"feature store {'on' if store.enabled else 'off'}", flush=True)
+    _sig_src = (os.path.join(mosaic_dir, f"{labels[0]}_B04.tif") if mode == "period"
+                else (paths[0] if paths else ""))
+    _sig = os.path.getmtime(_sig_src) if _sig_src and os.path.exists(_sig_src) else 0
+    cache_key = hashlib.md5(
+        (os.path.abspath(model_path) + "|" + str(os.path.getmtime(model_path)) + "|" +
+         os.path.abspath(enc_path) + "|" + str(os.path.getmtime(enc_path)) + "|" +
+         str(_sig) + "|" + ",".join(map(str, labels))).encode()).hexdigest()[:16]
+    cache_dir = os.path.join(out_dir, "cache")
+    cache_path = os.path.join(cache_dir, f"type_feats_{cache_key}.npz")
+    fcache = {}
+    if os.path.exists(cache_path):
+        _zc = np.load(cache_path)
+        _zf = _zc["feats"][:]
+        _zk = _zc["keys"][:]
+        fcache = {(int(a), int(b)): _zf[i] for i, (a, b) in enumerate(_zk)}
+        print(f"[forest_change] кэш фич типов: {len(fcache)} чипов "
+              f"({os.path.basename(cache_path)})", flush=True)
+    print(f"[forest_change] типы: TypeNet (энкодер {os.path.basename(enc_path)} + "
+          f"cross-attention readout {os.path.basename(model_path)}, динамическое T, "
+          f"readout на CPU{', texture 9' if cfc.has_spec else ''}), {len(labels)} дат",
+          flush=True)
     cells = []
     tiles = _tiles(w, h)
     if progress:
         progress(1)
+    pend = []
+    pend_n = [0]
+
+    def flush():
+        if not pend:
+            return
+        chips = pend[0][0] if len(pend) == 1 else np.concatenate([p[0] for p in pend], 0)
+        dtb = pend[0][1] if len(pend) == 1 else np.concatenate([p[1] for p in pend], 0)
+        doyb = pend[0][2] if len(pend) == 1 else np.concatenate([p[2] for p in pend], 0)
+        pos = [q for p in pend for q in p[3]]
+        M, D = chips.shape[0], chips.shape[1]
+        keys = [(int(r0 + rr), int(c0 + cc)) for (rr, cc) in pos]
+        feats = np.empty((M, D, 768), np.float32)
+        miss = [i for i, k_ in enumerate(keys) if k_ not in fcache]
+        if miss:
+            flat = chips[miss].reshape(len(miss) * D, 6, CHIP, CHIP)
+            mf = np.empty((len(miss) * D, 768), np.float32)
+            for i0 in range(0, len(miss) * D, 512):
+                mf[i0:i0 + 512] = enc.run(flat[i0:i0 + 512])
+            mf = mf.reshape(len(miss), D, 768)
+            for j, mi in enumerate(miss):
+                feats[mi] = mf[j]
+                fcache[keys[mi]] = mf[j].astype(np.float16)
+        for i, k_ in enumerate(keys):
+            if k_ not in miss and i not in miss:
+                feats[i] = fcache[k_]
+        specb = None
+        if cfc.has_spec:
+            specb = np.zeros((M, D, 9), np.float32)
+            for i in range(M):
+                for d in range(D):
+                    specb[i, d] = _texture9(np.clip(chips[i, d], 0.0, 1.5))
+        for i0 in range(0, M, 512):
+            logits = cfc.run(feats[i0:i0 + 512], dtb[i0:i0 + 512], doyb[i0:i0 + 512],
+                             None if specb is None else specb[i0:i0 + 512])
+            probs = _softmax(np.asarray(logits, dtype=np.float32))
+            for j in range(logits.shape[0]):
+                k = int(logits[j].argmax()) + 1       # 0/1/2 -> logging/windfall/fire
+                rr, cc = pos[i0 + j]
+                cells.append((rr, cc, k, float(probs[j, k - 1])))
+        pend.clear(); pend_n[0] = 0
 
     def process_window(ax, ay, series, change):
-        """Classify changed chips; reuse/encode each needed chip feature once."""
+        """Classify the changed chips of one read sub-window (series = per-date (6,h,w))."""
         D = len(series)
         th_sub, tw_sub = change.shape
         nh, nw = th_sub // CHIP, tw_sub // CHIP
         if nh == 0 or nw == 0:
             return
-        frac = change[:nh * CHIP, :nw * CHIP].reshape(
-            nh, CHIP, nw, CHIP).mean(axis=(1, 3))
+        frac = change[:nh * CHIP, :nw * CHIP].reshape(nh, CHIP, nw, CHIP).mean(axis=(1, 3))
         sel = np.argwhere(frac >= CHANGE_FRAC)
         if len(sel) == 0:
             return
-        needed = set()
-        for i, j in sel:
-            i, j = int(i), int(j)
-            for dj in (-1, 0, 1):
-                for di in (-1, 0, 1):
-                    needed.add((min(max(i + dj, 0), nh - 1),
-                                min(max(j + di, 0), nw - 1)))
-        coords = sorted(needed)
-        cindex = {c: k for k, c in enumerate(coords)}
-        gx0, gy0 = ax // CHIP, ay // CHIP
-        store_coords = [(gy0 + i, gx0 + j) for i, j in coords]
-        K = len(coords)
-        feat = np.empty((K, D, 768), np.float32)
-        have = np.zeros((K, D), bool)
-        for d, di in enumerate(date_indices):
-            if store.enabled and di is not None:
-                vals, avail = store.read_coords(store_coords, di)
-                feat[avail, d] = vals[avail]
-                have[avail, d] = True
-        for d, di in enumerate(date_indices):
-            miss = np.where(~have[:, d])[0]
-            if len(miss) == 0:
-                continue
-            raw = np.empty((len(miss), 6, CHIP, CHIP), np.float32)
-            for q, k in enumerate(miss):
-                i, j = coords[k]
-                raw[q] = series[d][:, i * CHIP:(i + 1) * CHIP,
-                                   j * CHIP:(j + 1) * CHIP].astype(np.float32) / SCALE
-            vals = enc.run(raw)
-            feat[miss, d] = vals
-            have[miss, d] = True
-            if store.enabled and di is not None:
-                store.write_coords([store_coords[k] for k in miss], di, vals)
-        M = len(sel)
-        feats = np.empty((M, D, 768), np.float32)
-        ctx = np.empty((M, D, 3, 3, 768), np.float32)
-        tex = np.empty((M, D, 9), np.float32)
-        spec = np.empty((M, D, 9), np.float32)
-        for n, (i, j) in enumerate(sel):
-            i, j = int(i), int(j)
-            for d in range(D):
-                feats[n, d] = feat[cindex[(i, j)], d]
-                raw = series[d][:, i * CHIP:(i + 1) * CHIP,
-                                j * CHIP:(j + 1) * CHIP].astype(np.float32)
-                ref = raw / SCALE
-                tex[n, d] = _texture9(np.clip(ref, 0.0, 1.5))
-                spec[n, d] = _features9(raw).mean(axis=(1, 2))
-                for dj in (-1, 0, 1):
-                    for di in (-1, 0, 1):
-                        ii = min(max(i + dj, 0), nh - 1)
-                        jj = min(max(j + di, 0), nw - 1)
-                        ctx[n, d, dj + 1, di + 1] = feat[cindex[(ii, jj)], d]
-        for b0 in range(0, M, CFC_BATCH):
-            b1 = min(M, b0 + CFC_BATCH)
-            m = b1 - b0
-            logits = cfc.run(feats[b0:b1], ctx[b0:b1],
-                             np.ones((m, D, 3, 3), np.float32),
-                             np.tile(dt_sel, (m, 1)),
-                             np.tile(doy_sel, (m, 1, 1)),
-                             tex[b0:b1], spec[b0:b1])
-            logits = np.asarray(logits, dtype=np.float32) + TYPE_BIAS
-            probs = _softmax(logits)
-            for q in range(m):
-                k = int(logits[q].argmax()) + 1
-                i, j = sel[b0 + q]
-                rr = ay + int(i) * CHIP
-                cc = ax + int(j) * CHIP
-                cells.append((rr, cc, k, float(probs[q, k - 1])))
+        chips = np.empty((len(sel), D, 6, CHIP, CHIP), np.float32)
+        for li in range(D):
+            b = series[li][:, :nh * CHIP, :nw * CHIP].astype(np.float32) / SCALE
+            arr = b.reshape(6, nh, CHIP, nw, CHIP).transpose(1, 3, 0, 2, 4)
+            chips[:, li] = arr[sel[:, 0], sel[:, 1]]
+        pend.append((chips, np.tile(dt_sel, (len(sel), 1)),
+                     np.tile(doy_sel, (len(sel), 1, 1)),
+                     [(ay + int(j) * CHIP, ax + int(i) * CHIP) for j, i in sel]))
+        pend_n[0] += len(sel)
+        if pend_n[0] >= 16:
+            flush()
 
     ex = ThreadPoolExecutor(max_workers=1)
 
@@ -1623,6 +1594,7 @@ def predict(mode, model_path, out_dir, period=None, mosaic_dir=None, files=None,
             B = series[-1].astype(np.float32) / SCALE
             invalid = np.zeros((th, tw), bool)
             process_window(x, y, series, _gate(A, B, invalid))
+        flush()
         # write the classes of the cells found in this tile
         for (rr, cc, k, _conf) in cells[n_before:]:
             out[rr - y:rr - y + CHIP, cc - x:cc - x + CHIP] = k
@@ -1631,7 +1603,13 @@ def predict(mode, model_path, out_dir, period=None, mosaic_dir=None, files=None,
         if progress:
             progress(int(100 * (ti + 1) / len(tiles)))
     ex.shutdown()
-    store.close()
+    if fcache:
+        os.makedirs(cache_dir, exist_ok=True)
+        _ck = np.array(list(fcache.keys()), np.int32)
+        _cf = np.stack([fcache[k_] for k_ in fcache]).astype(np.float16)
+        np.savez(cache_path, keys=_ck, feats=_cf)
+        print(f"[forest_change] кэш фич типов сохранён: {len(fcache)} чипов "
+              f"({os.path.getsize(cache_path) / 1e6:.0f} МБ)", flush=True)
     band = None
     ds_out = None
     if hasattr(cfc, "close"):
@@ -1652,11 +1630,9 @@ def predict(mode, model_path, out_dir, period=None, mosaic_dir=None, files=None,
                "boa_checked": len(_BOA_MODE), "boa_mode": _BOA_ENV,
                "series_warning": warn, "intermediate_types": bool(use_intermediate),
                "chip": CHIP, "tile_px": TILE_PX, "scale_m": gt[1], "change_thr": CHANGE_THR,
-               "type_bias": [float(x) for x in TYPE_BIAS],
                "cells": len(cells),
                "used_mask": os.path.basename(mask_file) if use_mask else None,
                "areas_ha": n_px,
-               "feature_store": store.info(),
                "classes_tif": cls_path, "changes_gpkg": gpkg, "cells_gpkg": cells_path}
     with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=2, ensure_ascii=False)
